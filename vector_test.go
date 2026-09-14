@@ -2,7 +2,6 @@ package vector
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"io"
 	"math"
@@ -17,7 +16,7 @@ type mockEmbedder struct {
 	err error
 }
 
-func (m *mockEmbedder) Embed(_ context.Context, _ string) ([]float32, error) {
+func (m *mockEmbedder) Embed(_ string) ([]float32, error) {
 	return m.vec, m.err
 }
 

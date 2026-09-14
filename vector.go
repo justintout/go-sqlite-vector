@@ -4,7 +4,6 @@
 package vector
 
 import (
-	"context"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -15,7 +14,7 @@ import (
 
 // Embedder produces vector embeddings from text.
 type Embedder interface {
-	Embed(ctx context.Context, text string) ([]float32, error)
+	Embed(text string) ([]float32, error)
 }
 
 // Chunker splits text into chunks for embedding.
@@ -188,7 +187,7 @@ func Register(conn *sqlite.Conn, dim int, opts ...Option) error {
 				return sqlite.Value{}, fmt.Errorf("vector_embed: no embedder configured, call Register with WithEmbedder")
 			}
 			text := args[0].Text()
-			floats, err := cfg.embedder.Embed(context.Background(), text)
+			floats, err := cfg.embedder.Embed(text)
 			if err != nil {
 				return sqlite.Value{}, fmt.Errorf("vector_embed: %w", err)
 			}

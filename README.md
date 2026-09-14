@@ -76,7 +76,7 @@ func WithChunker(c Chunker) Option
 
 // Embedder produces vector embeddings from text.
 type Embedder interface {
-    Embed(ctx context.Context, text string) ([]float32, error)
+    Embed(text string) ([]float32, error)
 }
 
 // Chunker splits text into chunks for embedding.
@@ -206,9 +206,9 @@ The optional `vector_embed` function converts text to an embedding inside SQL. P
 ```go
 type myEmbedder struct{}
 
-func (m *myEmbedder) Embed(ctx context.Context, text string) ([]float32, error) {
+func (m *myEmbedder) Embed(text string) ([]float32, error) {
     // Call your embedding API (OpenAI, Ollama, etc.)
-    return callEmbeddingAPI(ctx, text)
+    return callEmbeddingAPI(text)
 }
 
 vector.Register(conn, 768, vector.WithEmbedder(&myEmbedder{}))
@@ -223,7 +223,7 @@ LIMIT 5;
 
 `vector_embed` is not deterministic, so SQLite calls `Embed` again for every row it evaluates, even with a constant argument. Wrap a query embedding in a scalar subquery, as above, to call `Embed` once per query. Without the subquery, the search above calls the embedding API once per row in `documents`.
 
-The `ctx` passed to `Embed` is `context.Background()`, so `Conn.SetInterrupt` does not cancel an embedding request. Enforce timeouts inside your `Embedder`.
+`Embed` runs inside the SQLite step and blocks the query until it returns. Interrupting the connection with `Conn.SetInterrupt` does not stop a running `Embed` call. Bound request time inside your `Embedder`, for example with an HTTP client timeout.
 
 `vector_embed` returns a SQL error when no embedder is configured, when `Embed` returns an error, or when the embedding has the wrong dimension.
 
