@@ -4,7 +4,7 @@
 
 Pure Go vector search for SQLite. No CGo required.
 
-Register scalar SQL functions on a [zombiezen.com/go/sqlite](https://pkg.go.dev/zombiezen.com/go/sqlite) connection to store embeddings as blobs and run k-nearest neighbor queries with `ORDER BY vector_distance(...) LIMIT k`.
+The package registers SQL functions and virtual tables on a [zombiezen.com/go/sqlite](https://pkg.go.dev/zombiezen.com/go/sqlite) connection. Store embeddings as blobs, then find the k nearest neighbors with `ORDER BY vector_distance(...) LIMIT k` or with the `vector_index` virtual table.
 
 ```go
 conn, _ := sqlite.OpenConn(":memory:")
@@ -36,11 +36,15 @@ LIMIT 5;
 go get github.com/justintout/go-sqlite-vector
 ```
 
-Requires Go 1.23+. The only dependency is `zombiezen.com/go/sqlite`.
+Requires Go 1.23+. The only direct dependency is `zombiezen.com/go/sqlite`, which uses the pure Go `modernc.org/sqlite`.
+
+## Registration
+
+`vector.Register` fixes the vector dimension for a connection and registers every function and module below. SQLite keeps functions per connection, so call `Register` on each new connection. With `sqlitex.Pool`, call it from `PoolOptions.PrepareConn`. Calling `Register` again on the same connection replaces the earlier registration. `Register` returns an error if the dimension is less than 1.
 
 ## SQL Functions
 
-All functions are registered by calling `vector.Register`. NULL inputs produce NULL outputs.
+NULL inputs produce NULL outputs. Errors abort the statement.
 
 | Function | Signature | Description |
 |---|---|---|
@@ -51,12 +55,14 @@ All functions are registered by calling `vector.Register`. NULL inputs produce N
 | `vector_embed` | `(text TEXT) -> BLOB` | Embed text into a float32 blob using a configured `Embedder` |
 | `vector_chunk` | `(text TEXT) -> (value TEXT, chunk_index INTEGER)` | Table-valued: split text into chunk rows using a configured `Chunker` |
 
-Squared L2 is used instead of Euclidean distance because it preserves nearest-neighbor ordering and avoids the square root.
+The distance functions return squared L2 distance. It skips the square root and orders neighbors the same way as Euclidean distance.
+
+Every blob must match the registered dimension. `vector_distance` rejects quantized blobs, and `vector_distance_q` rejects float32 blobs.
 
 ## Go API
 
 ```go
-// Register all SQL functions for the given dimension.
+// Register all SQL functions and modules for the given dimension.
 func Register(conn *sqlite.Conn, dim int, opts ...Option) error
 
 // Enable int8 quantization with a global min/max range.
@@ -65,13 +71,13 @@ func WithQuantRange(min, max float32) Option
 // Enable the vector_embed SQL function with a custom embedder.
 func WithEmbedder(e Embedder) Option
 
+// Enable the vector_chunk table-valued function with a custom chunker.
+func WithChunker(c Chunker) Option
+
 // Embedder produces vector embeddings from text.
 type Embedder interface {
     Embed(ctx context.Context, text string) ([]float32, error)
 }
-
-// Enable the vector_chunk table-valued function with a custom chunker.
-func WithChunker(c Chunker) Option
 
 // Chunker splits text into chunks for embedding.
 type Chunker interface {
@@ -89,15 +95,28 @@ Use `Float32ToBlob` to bind embeddings as query parameters instead of going thro
 
 ```go
 emb := vector.Float32ToBlob(queryVector)
-sqlitex.ExecuteTransient(conn,
+var ids []int64
+err := sqlitex.ExecuteTransient(conn,
     "SELECT id FROM documents ORDER BY vector_distance(embedding, ?1) LIMIT 10",
-    &sqlitex.ExecOptions{Args: []any{emb}},
+    &sqlitex.ExecOptions{
+        Args: []any{emb},
+        ResultFunc: func(stmt *sqlite.Stmt) error {
+            ids = append(ids, stmt.ColumnInt64(0))
+            return nil
+        },
+    },
 )
 ```
 
+### Blob formats
+
+A float32 blob is `dim` little-endian IEEE 754 float32 values with no header, `dim * 4` bytes in total.
+
+A quantized blob is the header bytes `0x00 0x01` followed by `dim` signed int8 values, `2 + dim` bytes in total.
+
 ## Quantization
 
-Optional scalar int8 quantization reduces storage from `dim * 4` bytes to `2 + dim` bytes per vector. Enable it by passing `WithQuantRange` to `Register`:
+Scalar int8 quantization reduces storage from `dim * 4` bytes to `2 + dim` bytes per vector. Pass `WithQuantRange` to `Register` to enable it:
 
 ```go
 vector.Register(conn, 768, vector.WithQuantRange(-1.0, 1.0))
@@ -112,11 +131,18 @@ ORDER BY vector_distance_q(embedding_q, vector_quantize(vector_encode('[0.15, ..
 LIMIT 10;
 ```
 
-Values outside the configured range are clamped silently. Calling `vector_quantize` or `vector_distance_q` without configuring a range returns a SQL error.
+Quantization maps the range `[min, max]` linearly onto `[-128, 127]`:
+
+```
+quantize(v)   = clamp(round((v - min) / (max - min) * 255 - 128), -128, 127)
+dequantize(q) = (q + 128) / 255 * (max - min) + min
+```
+
+Values outside the range are clamped without an error. Pick a range that covers your embedding model's output. `vector_distance_q` returns the squared L2 distance between the dequantized vectors. Calling `vector_quantize` or `vector_distance_q` without a configured range returns a SQL error.
 
 ## Vector Index
 
-The `vector_index` virtual table is a faster alternative to `ORDER BY vector_distance(...)` for large tables. It stores vectors in chunks of about 1 MiB and scans them in Go across `GOMAXPROCS` goroutines, instead of calling a SQL function for every row.
+The `vector_index` virtual table searches large tables faster than `ORDER BY vector_distance(...)`. It stores vectors in chunks of about 1 MiB and scans them in Go across `GOMAXPROCS` goroutines. The scalar functions instead run once per row.
 
 ```sql
 CREATE VIRTUAL TABLE docs_vec USING vector_index();     -- float32
@@ -144,17 +170,21 @@ WHERE v.embedding MATCH vector_encode('[0.15, 0.25, 0.35]') AND v.k = 5
 ORDER BY v.distance;
 ```
 
-`embedding` is written and matched as a float32 blob. int8 tables quantize on write and on search using the `WithQuantRange` range, and return `vector_distance_q` distances. `UPDATE` and `DELETE` work as on a normal table.
+The table has an `embedding` column and the hidden columns `distance` and `k`. Write and match `embedding` as a float32 blob. SQLite assigns a rowid when an insert omits one. `UPDATE` and `DELETE` work as on a normal table.
+
+A search returns rows by ascending distance, with rowid breaking ties. A search needs either `k` or `LIMIT`; without one it returns an error. Aggregates and `GROUP BY` also block `LIMIT` from reaching the table, so use `k` there too. With `LIMIT n OFFSET m`, the table finds the `n + m` nearest rows and SQLite skips the first `m`.
+
+int8 tables quantize vectors on write and on search with the `WithQuantRange` range. They return `vector_distance_q` distances, and reading `embedding` returns a quantized blob.
 
 ### Chunk size
 
-By default each chunk holds about 1 MiB of vector data: 2048 float32 vectors at 128 dimensions, 170 at 1536. `chunk_size=N` sets the number of vectors per chunk when the table is created:
+By default each chunk holds about 1 MiB of vector data: 2048 float32 vectors at 128 dimensions, 170 at 1536. `chunk_size=N` sets the number of vectors per chunk when the table is created. Arguments may appear in any order.
 
 ```sql
 CREATE VIRTUAL TABLE docs_vec USING vector_index(float32, chunk_size=512);
 ```
 
-Larger chunks mean fewer SQLite rows to read per search, but writes into a chunk slow down as it grows. Measured on Apple M3 Max at 128, 768, and 1536 dimensions:
+Larger chunks mean fewer SQLite rows to read per search, but writes into a chunk slow down as the chunk grows. Measured on Apple M3 Max at 128, 768, and 1536 dimensions:
 
 | Vector data per chunk | Insert, vs 1 MiB | Search p50, vs 1 MiB |
 |---|---|---|
@@ -163,13 +193,15 @@ Larger chunks mean fewer SQLite rows to read per search, but writes into a chunk
 | 1 MiB (default) | | |
 | 4 MiB | 4.5-16x slower | at most 4% faster |
 
-The chunk size cannot be changed after creation; copy the rows into a new table to change it.
+The chunk size cannot change after creation. To change it, copy the rows into a new table.
 
-The table keeps its data in ordinary shadow tables (`docs_vec_info`, `docs_vec_chunks`, `docs_vec_data`, `docs_vec_rowids`), so writes follow SQLite transactions. Reopening a database with a different dimension or quantization range than the table was created with returns an error.
+### Storage
+
+The table keeps its data in ordinary shadow tables (`docs_vec_info`, `docs_vec_chunks`, `docs_vec_data`, `docs_vec_rowids`), so writes follow SQLite transactions. `ALTER TABLE ... RENAME` and `DROP TABLE` rename and drop the shadow tables. Connecting to an existing table with a different dimension or quantization range than it was created with returns an error.
 
 ## Embedding
 
-Optional `vector_embed` function converts text to embeddings inside SQL. Provide an `Embedder` implementation via `WithEmbedder`:
+The optional `vector_embed` function converts text to an embedding inside SQL. Provide an `Embedder` implementation with `WithEmbedder`:
 
 ```go
 type myEmbedder struct{}
@@ -185,15 +217,19 @@ vector.Register(conn, 768, vector.WithEmbedder(&myEmbedder{}))
 ```sql
 SELECT id, content
 FROM documents
-ORDER BY vector_distance(embedding, vector_embed('search query'))
+ORDER BY vector_distance(embedding, (SELECT vector_embed('search query')))
 LIMIT 5;
 ```
 
-Calling `vector_embed` without configuring an embedder returns a SQL error.
+`vector_embed` is not deterministic, so SQLite calls `Embed` again for every row it evaluates, even with a constant argument. Wrap a query embedding in a scalar subquery, as above, to call `Embed` once per query. Without the subquery, the search above calls the embedding API once per row in `documents`.
+
+The `ctx` passed to `Embed` is `context.Background()`, so `Conn.SetInterrupt` does not cancel an embedding request. Enforce timeouts inside your `Embedder`.
+
+`vector_embed` returns a SQL error when no embedder is configured, when `Embed` returns an error, or when the embedding has the wrong dimension.
 
 ## Chunking
 
-Optional `vector_chunk` table-valued function splits text into rows for per-chunk embedding. Provide a `Chunker` implementation via `WithChunker`:
+The optional `vector_chunk` table-valued function splits text into rows for per-chunk embedding. Provide a `Chunker` implementation with `WithChunker`:
 
 ```go
 type myChunker struct{}
@@ -216,13 +252,13 @@ SELECT :doc_id, chunk_index, value, vector_embed(value)
 FROM vector_chunk(:text);
 ```
 
-Each row returned by `vector_chunk` has a `value` (the chunk text) and a `chunk_index` (0-based position). Calling `vector_chunk` without configuring a chunker returns a SQL error.
+Each row from `vector_chunk` has a `value` (the chunk text) and a `chunk_index` (0-based position). NULL text produces no rows. Calling `vector_chunk` without a configured chunker returns a SQL error.
 
 ## Design
 
-- **Brute-force scan**: search is a linear scan over all rows, through the scalar functions or `vector_index`, appropriate for SQLite-scale datasets (thousands to low millions of vectors).
-- **Pure Go**: all vector math uses `encoding/binary` and `math` from the standard library.
-- **Single package**: everything lives in package `vector` at the module root. All internals are unexported.
+Every search is an exact brute-force scan over all rows, through the scalar functions or `vector_index`. There is no approximate index such as HNSW. This suits SQLite-scale datasets of thousands to low millions of vectors. For larger datasets, or for latency far below the numbers in [SIFT1M](#sift1m), use a dedicated approximate nearest neighbor library.
+
+All vector math uses `encoding/binary` and `math` from the standard library. The code is a single package, `vector`, at the module root.
 
 ## Benchmarks
 
@@ -255,7 +291,7 @@ go test -tags sift -run TestSIFT1M -timeout 0 -v -sift.dir .tmp/sift
 uv run bench/sift_compare.py .tmp/sift 100
 ```
 
-Results on Apple M3 Max, macOS 15.7, Go 1.24.12. Build time is the time to insert all vectors (HNSW builds use all cores).
+Results on Apple M3 Max, macOS 15.7, Go 1.24.12. Build time is the time to insert all vectors. HNSW builds use all cores.
 
 | Implementation | Search | Build | p50 | QPS | Recall@10 | Recall@100 |
 |---|---|---|---|---|---|---|
@@ -269,9 +305,11 @@ Results on Apple M3 Max, macOS 15.7, Go 1.24.12. Build time is the time to inser
 | FAISS 1.15 HNSW M=16 ef=512 | approximate | 28.7s | 0.91 ms | 1,121 | 0.999 | 0.999 |
 | hnswlib 0.8 M=16 ef=512 | approximate | 46.8s | 1.22 ms | 852 | 0.999 | 0.998 |
 
-Exact recall@10 is 0.999 rather than 1.000 because the ground truth contains tied distances. The int8 column stores 130 bytes per vector instead of 512.
+Exact recall@10 is 0.999 rather than 1.000 because the ground truth contains tied distances. The int8 rows store 130 bytes per vector instead of 512.
 
-Scans read the whole table through SQLite's pager. Memory-mapping the database file avoids a `pread` system call per page and speeds up scans of large tables. Set the size to at least the database file size:
+### Memory-mapped I/O
+
+Scans read the whole table through SQLite's pager. Memory-mapping the database file avoids a `pread` system call per page, which speeds up scans of large tables. Set the size to at least the database file size:
 
 ```sql
 PRAGMA mmap_size = 4294967296; -- 4 GiB
