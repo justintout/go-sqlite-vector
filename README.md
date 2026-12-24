@@ -36,7 +36,7 @@ LIMIT 5;
 go get github.com/justintout/go-sqlite-vector
 ```
 
-Requires Go 1.23+. The only direct dependency is `zombiezen.com/go/sqlite`, which uses the pure Go `modernc.org/sqlite`.
+Requires Go 1.26+. The only direct dependency is `zombiezen.com/go/sqlite`, which uses the pure Go `modernc.org/sqlite`.
 
 ## Registration
 
@@ -142,7 +142,7 @@ Values outside the range are clamped without an error. Pick a range that covers 
 
 ## Vector Index
 
-The `vector_index` virtual table searches large tables faster than `ORDER BY vector_distance(...)`. It stores vectors in chunks of about 1 MiB and scans them in Go across `GOMAXPROCS` goroutines. The scalar functions instead run once per row.
+The `vector_index` virtual table searches large tables much faster than `ORDER BY vector_distance(...)`. It stores vectors in chunks of about 1 MiB, keeps an in-memory chunk cache coherent across transactions and connections (via `TransactionVTable`/`SavepointVTable` and `PRAGMA data_version`), buffers writes until commit, and scans chunks in parallel with SIMD kernels across `GOMAXPROCS` workers. The scalar functions instead run once per row.
 
 ```sql
 CREATE VIRTUAL TABLE docs_vec USING vector_index();     -- float32
@@ -197,7 +197,7 @@ The chunk size cannot change after creation. To change it, copy the rows into a 
 
 ### Storage
 
-The table keeps its data in ordinary shadow tables (`docs_vec_info`, `docs_vec_chunks`, `docs_vec_data`, `docs_vec_rowids`), so writes follow SQLite transactions. `ALTER TABLE ... RENAME` and `DROP TABLE` rename and drop the shadow tables. Connecting to an existing table with a different dimension or quantization range than it was created with returns an error.
+The table keeps its data in three shadow tables (`docs_vec_info`, `docs_vec_chunks`, `docs_vec_data`), so writes follow SQLite transactions and savepoints. `ALTER TABLE ... RENAME` and `DROP TABLE` rename and drop the shadow tables. Connecting to an existing table with a different dimension or quantization range than it was created with returns an error.
 
 ## Embedding
 
@@ -258,7 +258,7 @@ Each row from `vector_chunk` has a `value` (the chunk text) and a `chunk_index` 
 
 Every search is an exact brute-force scan over all rows, through the scalar functions or `vector_index`. There is no approximate index such as HNSW. This suits SQLite-scale datasets of thousands to low millions of vectors. For larger datasets, or for latency far below the numbers in [SIFT1M](#sift1m), use a dedicated approximate nearest neighbor library.
 
-All vector math uses `encoding/binary` and `math` from the standard library. The code is a single package, `vector`, at the module root.
+Distance kernels use pure-Go Plan 9 assembly SIMD on `arm64` (NEON and ARMv8.2-A `SDOT`) and `amd64` (AVX2/FMA) with a standard-library Go fallback on other architectures, requiring no CGo. The code is a single package, `vector`, at the module root.
 
 ## Benchmarks
 
@@ -266,18 +266,27 @@ All vector math uses `encoding/binary` and `math` from the standard library. The
 go test -bench=. -benchmem ./...
 ```
 
-Results on Apple M3 Max. Distance benchmarks operate on encoded blobs, as the SQL functions do:
+Results on Apple M3 Max (`go test -run=^$ -bench=. -benchmem -benchtime=500ms .`):
 
 ```
-BenchmarkL2Distance/dim=384            4908330     241.5 ns/op     0 B/op    0 allocs/op
-BenchmarkL2Distance/dim=768            2496775     483.3 ns/op     0 B/op    0 allocs/op
-BenchmarkL2Distance/dim=1536           1246688     965.9 ns/op     0 B/op    0 allocs/op
-BenchmarkQuantize/dim=384              2521759     477.5 ns/op   416 B/op    1 allocs/op
-BenchmarkQuantize/dim=768              1269049     944.5 ns/op   896 B/op    1 allocs/op
-BenchmarkQuantize/dim=1536              630952    1889   ns/op  1792 B/op    1 allocs/op
-BenchmarkL2DistanceQuantized/dim=384  11420806     104.5 ns/op     0 B/op    0 allocs/op
-BenchmarkL2DistanceQuantized/dim=768   5961984     201.5 ns/op     0 B/op    0 allocs/op
-BenchmarkL2DistanceQuantized/dim=1536  3041773     398.2 ns/op     0 B/op    0 allocs/op
+BenchmarkL2Distance/dim=128                                    29133165       20.12 ns/op        0 B/op     0 allocs/op
+BenchmarkL2Distance/dim=384                                    10888714       54.98 ns/op        0 B/op     0 allocs/op
+BenchmarkL2Distance/dim=768                                     5538567      108.4  ns/op        0 B/op     0 allocs/op
+BenchmarkL2Distance/dim=1536                                    2833329      211.6  ns/op        0 B/op     0 allocs/op
+BenchmarkL2DistanceQuantized/dim=128                           84113626        7.08 ns/op        0 B/op     0 allocs/op
+BenchmarkL2DistanceQuantized/dim=384                           30122749       19.96 ns/op        0 B/op     0 allocs/op
+BenchmarkL2DistanceQuantized/dim=768                           15313104       39.45 ns/op        0 B/op     0 allocs/op
+BenchmarkL2DistanceQuantized/dim=1536                           7756334       77.75 ns/op        0 B/op     0 allocs/op
+BenchmarkIndexSearch/float32/n=10000/dim=128/k=10                 10000    52271    ns/op     5001 B/op    35 allocs/op
+BenchmarkIndexSearch/int8/n=10000/dim=128/k=10                    26401    22570    ns/op     3944 B/op    17 allocs/op
+BenchmarkIndexSearch/float32/n=10000/dim=768/k=10                  2637   208781    ns/op     4232 B/op    35 allocs/op
+BenchmarkIndexSearch/int8/n=10000/dim=768/k=10                    13298    45398    ns/op     7464 B/op    37 allocs/op
+BenchmarkIndexSearch/float32/n=100000/dim=128/k=100                1326   415269    ns/op    29224 B/op    35 allocs/op
+BenchmarkIndexSearch/int8/n=100000/dim=128/k=100                   4621   117209    ns/op    33576 B/op    37 allocs/op
+BenchmarkIndexInsertBatch/float32/dim=128                           187  3205122    ns/op  1560003 rows/s
+BenchmarkIndexInsertBatch/int8/dim=128                              200  2983665    ns/op  1675791 rows/s
+BenchmarkIndexInsertSingle/float32                                81831     7685    ns/op      786 B/op     5 allocs/op
+BenchmarkIndexInsertSingle/int8                                   82633     7907    ns/op      422 B/op     5 allocs/op
 ```
 
 ### SIFT1M
@@ -291,14 +300,14 @@ go test -tags sift -run TestSIFT1M -timeout 0 -v -sift.dir .tmp/sift
 uv run bench/sift_compare.py .tmp/sift 100
 ```
 
-Results on Apple M3 Max, macOS 15.7, Go 1.24.12. Build time is the time to insert all vectors. HNSW builds use all cores.
+Results on Apple M3 Max, macOS 15.7, Go 1.27.1 (`modernc.org/sqlite` v1.64.0). Build time is the time to insert all vectors. HNSW builds use all cores.
 
 | Implementation | Search | Build | p50 | QPS | Recall@10 | Recall@100 |
 |---|---|---|---|---|---|---|
-| go-sqlite-vector `vector_distance` | exact scan | 2.6s | 385 ms | 2.6 | 0.999 | 1.000 |
-| go-sqlite-vector `vector_distance_q` (int8) | quantized scan | +3.3s | 347 ms | 2.9 | 0.983 | 0.988 |
-| go-sqlite-vector `vector_index` | exact chunk scan | 13.6s | 145 ms | 6.7 | 0.999 | 1.000 |
-| go-sqlite-vector `vector_index(int8)` | quantized chunk scan | 13.6s | 39 ms | 25.0 | 0.983 | 0.988 |
+| go-sqlite-vector `vector_distance` | exact scan | 2.2s | 289 ms | 3.4 | 0.999 | 1.000 |
+| go-sqlite-vector `vector_distance_q` (int8) | quantized scan | +2.5s | 272 ms | 3.6 | 0.983 | 0.988 |
+| go-sqlite-vector `vector_index` | exact SIMD scan | 1.6s | 4.20 ms | 237 | 0.999 | 1.000 |
+| go-sqlite-vector `vector_index(int8)` | quantized SIMD scan | 0.8s | 1.22 ms | 823 | 0.983 | 0.988 |
 | sqlite-vec 0.1.9 `vec_distance_l2` | exact scan | 1.4s | 306 ms | 3.3 | 0.999 | 1.000 |
 | sqlite-vec 0.1.9 `vec0` | exact scan | 4.4s | 143 ms | 6.9 | 0.999 | 1.000 |
 | FAISS 1.15 `IndexFlatL2` | exact, in memory | 0.0s | 7.9 ms | 125 | 0.999 | 1.000 |
@@ -309,13 +318,13 @@ Exact recall@10 is 0.999 rather than 1.000 because the ground truth contains tie
 
 ### Memory-mapped I/O
 
-Scans read the whole table through SQLite's pager. Memory-mapping the database file avoids a `pread` system call per page, which speeds up scans of large tables. Set the size to at least the database file size:
+Scalar function scans (`vector_distance` and `vector_distance_q`) read the whole table through SQLite's pager on every query. Memory-mapping the database file avoids a `pread` system call per page, which speeds up scalar scans and initial `vector_index` cold loads on large files. Set the size to at least the database file size:
 
 ```sql
 PRAGMA mmap_size = 4294967296; -- 4 GiB
 ```
 
-With this setting, SIFT1M p50 latency drops to 248 ms for `vector_distance`, 287 ms for `vector_distance_q`, 64 ms for `vector_index`, and 17 ms for `vector_index(int8)`. The comparison table above uses default settings for every SQLite implementation.
+The comparison table above uses default settings for every SQLite implementation.
 
 ## License
 

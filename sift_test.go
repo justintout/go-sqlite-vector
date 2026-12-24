@@ -134,8 +134,8 @@ func TestSIFT1M(t *testing.T) {
 		}
 		slices.Sort(lat)
 		n := float64(nq)
-		t.Logf("%-14s %10v %10v %10.2f %8.4f %8.4f %8.4f", m.name,
-			lat[nq/2].Round(time.Millisecond), lat[nq*99/100].Round(time.Millisecond),
+		t.Logf("%-14s %9.2fms %9.2fms %10.2f %8.4f %8.4f %8.4f", m.name,
+			float64(lat[nq/2])/1e6, float64(lat[nq*99/100])/1e6,
 			n/total.Seconds(), r1/n, r10/n, r100/n)
 	}
 }
