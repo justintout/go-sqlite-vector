@@ -2,63 +2,77 @@ package vector
 
 import (
 	"encoding/json"
+	"fmt"
 	"math/rand"
+	"strconv"
 	"testing"
+
+	"zombiezen.com/go/sqlite"
+	"zombiezen.com/go/sqlite/sqlitex"
 )
 
-func randomFloat32s(n int) []float32 {
+func randomFloat32s(rng *rand.Rand, n int) []float32 {
 	v := make([]float32, n)
 	for i := range v {
-		v[i] = rand.Float32()*2 - 1 // range [-1, 1]
+		v[i] = rng.Float32()*2 - 1
 	}
 	return v
 }
 
 func BenchmarkL2Distance(b *testing.B) {
-	for _, dim := range []int{384, 768, 1536} {
-		a := Float32ToBlob(randomFloat32s(dim))
-		c := Float32ToBlob(randomFloat32s(dim))
-		b.Run("dim="+itoa(dim), func(b *testing.B) {
+	rng := rand.New(rand.NewSource(42))
+	for _, dim := range []int{128, 384, 768, 1536} {
+		a := Float32ToBlob(randomFloat32s(rng, dim))
+		c := Float32ToBlob(randomFloat32s(rng, dim))
+		b.Run("dim="+strconv.Itoa(dim), func(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
+			var sink float64
 			for i := 0; i < b.N; i++ {
-				l2Squared(a, c)
+				sink = l2Squared(a, c)
 			}
+			_ = sink
 		})
 	}
 }
 
 func BenchmarkQuantize(b *testing.B) {
-	for _, dim := range []int{384, 768, 1536} {
-		v := randomFloat32s(dim)
-		b.Run("dim="+itoa(dim), func(b *testing.B) {
+	rng := rand.New(rand.NewSource(42))
+	for _, dim := range []int{128, 384, 768, 1536} {
+		v := randomFloat32s(rng, dim)
+		b.Run("dim="+strconv.Itoa(dim), func(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
+			var sink []byte
 			for i := 0; i < b.N; i++ {
-				quantize(v, -1.0, 1.0)
+				sink = quantize(v, -1.0, 1.0)
 			}
+			_ = sink
 		})
 	}
 }
 
 func BenchmarkL2DistanceQuantized(b *testing.B) {
-	for _, dim := range []int{384, 768, 1536} {
-		qa := quantize(randomFloat32s(dim), -1.0, 1.0)
-		qc := quantize(randomFloat32s(dim), -1.0, 1.0)
-		b.Run("dim="+itoa(dim), func(b *testing.B) {
+	rng := rand.New(rand.NewSource(42))
+	for _, dim := range []int{128, 384, 768, 1536} {
+		qa := quantize(randomFloat32s(rng, dim), -1.0, 1.0)
+		qc := quantize(randomFloat32s(rng, dim), -1.0, 1.0)
+		b.Run("dim="+strconv.Itoa(dim), func(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
+			var sink float64
 			for i := 0; i < b.N; i++ {
-				l2SquaredQuantized(qa, qc, -1.0, 1.0)
+				sink = l2SquaredQuantized(qa, qc, -1.0, 1.0)
 			}
+			_ = sink
 		})
 	}
 }
 
 func BenchmarkVectorEncode(b *testing.B) {
-	for _, dim := range []int{384, 768, 1536} {
-		v := randomFloat32s(dim)
-		// Build JSON array
+	rng := rand.New(rand.NewSource(42))
+	for _, dim := range []int{128, 384, 768, 1536} {
+		v := randomFloat32s(rng, dim)
 		f64 := make([]float64, dim)
 		for i, f := range v {
 			f64[i] = float64(f)
@@ -66,31 +80,199 @@ func BenchmarkVectorEncode(b *testing.B) {
 		jsonBytes, _ := json.Marshal(f64)
 		jsonStr := string(jsonBytes)
 
-		b.Run("dim="+itoa(dim), func(b *testing.B) {
+		conn, err := sqlite.OpenConn(":memory:")
+		if err != nil {
+			b.Fatal(err)
+		}
+		if err := Register(conn, dim); err != nil {
+			b.Fatal(err)
+		}
+		stmt := conn.Prep("SELECT vector_encode(?1)")
+
+		b.Run("dim="+strconv.Itoa(dim), func(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for i := 0; i < b.N; i++ {
-				var nums []float64
-				json.Unmarshal([]byte(jsonStr), &nums)
-				floats := make([]float32, len(nums))
-				for j, n := range nums {
-					floats[j] = float32(n)
+				stmt.BindText(1, jsonStr)
+				if _, err := stmt.Step(); err != nil {
+					b.Fatal(err)
 				}
-				Float32ToBlob(floats)
+				stmt.Reset()
+			}
+		})
+		stmt.Finalize()
+		conn.Close()
+	}
+}
+
+func BenchmarkIndexSearch(b *testing.B) {
+	cases := []struct {
+		storage string
+		n       int
+		dim     int
+		k       int
+	}{
+		{"float32", 10_000, 128, 10},
+		{"int8", 10_000, 128, 10},
+		{"float32", 10_000, 768, 10},
+		{"int8", 10_000, 768, 10},
+		{"float32", 100_000, 128, 100},
+		{"int8", 100_000, 128, 100},
+	}
+
+	for _, tc := range cases {
+		name := fmt.Sprintf("%s/n=%d/dim=%d/k=%d", tc.storage, tc.n, tc.dim, tc.k)
+		b.Run(name, func(b *testing.B) {
+			rng := rand.New(rand.NewSource(42))
+			conn, err := sqlite.OpenConn(":memory:")
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer conn.Close()
+			if err := Register(conn, tc.dim, WithQuantRange(-1.0, 1.0)); err != nil {
+				b.Fatal(err)
+			}
+			if err := sqlitex.ExecuteTransient(conn, fmt.Sprintf("CREATE VIRTUAL TABLE idx USING vector_index(%s)", tc.storage), nil); err != nil {
+				b.Fatal(err)
+			}
+			if err := sqlitex.ExecuteTransient(conn, "BEGIN", nil); err != nil {
+				b.Fatal(err)
+			}
+			ins := conn.Prep("INSERT INTO idx (rowid, embedding) VALUES (?1, ?2)")
+			for i := range tc.n {
+				ins.BindInt64(1, int64(i))
+				ins.BindBytes(2, Float32ToBlob(randomFloat32s(rng, tc.dim)))
+				if _, err := ins.Step(); err != nil {
+					b.Fatal(err)
+				}
+				ins.Reset()
+			}
+			ins.Finalize()
+			if err := sqlitex.ExecuteTransient(conn, "COMMIT", nil); err != nil {
+				b.Fatal(err)
+			}
+
+			query := Float32ToBlob(randomFloat32s(rng, tc.dim))
+			stmt := conn.Prep("SELECT rowid, distance FROM idx WHERE embedding MATCH ?1 AND k = ?2")
+			defer stmt.Finalize()
+
+			// Warm one search so cold load is not mixed into steady-state benchmark.
+			stmt.BindBytes(1, query)
+			stmt.BindInt64(2, int64(tc.k))
+			for {
+				row, err := stmt.Step()
+				if err != nil {
+					b.Fatal(err)
+				}
+				if !row {
+					break
+				}
+			}
+			stmt.Reset()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				stmt.BindBytes(1, query)
+				stmt.BindInt64(2, int64(tc.k))
+				for {
+					row, err := stmt.Step()
+					if err != nil {
+						b.Fatal(err)
+					}
+					if !row {
+						break
+					}
+				}
+				stmt.Reset()
 			}
 		})
 	}
 }
 
-func itoa(n int) string {
-	switch n {
-	case 384:
-		return "384"
-	case 768:
-		return "768"
-	case 1536:
-		return "1536"
-	default:
-		return "?"
+func BenchmarkIndexInsertBatch(b *testing.B) {
+	const batchN = 5000
+	for _, storage := range []string{"float32", "int8"} {
+		for _, dim := range []int{128, 768} {
+			name := fmt.Sprintf("%s/dim=%d", storage, dim)
+			b.Run(name, func(b *testing.B) {
+				rng := rand.New(rand.NewSource(42))
+				vecs := make([][]byte, batchN)
+				for i := range vecs {
+					vecs[i] = Float32ToBlob(randomFloat32s(rng, dim))
+				}
+				b.ReportAllocs()
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					b.StopTimer()
+					conn, err := sqlite.OpenConn(":memory:")
+					if err != nil {
+						b.Fatal(err)
+					}
+					if err := Register(conn, dim, WithQuantRange(-1.0, 1.0)); err != nil {
+						b.Fatal(err)
+					}
+					if err := sqlitex.ExecuteTransient(conn, fmt.Sprintf("CREATE VIRTUAL TABLE idx USING vector_index(%s)", storage), nil); err != nil {
+						b.Fatal(err)
+					}
+					ins := conn.Prep("INSERT INTO idx (rowid, embedding) VALUES (?1, ?2)")
+					b.StartTimer()
+
+					if err := sqlitex.ExecuteTransient(conn, "BEGIN", nil); err != nil {
+						b.Fatal(err)
+					}
+					for j, v := range vecs {
+						ins.BindInt64(1, int64(j))
+						ins.BindBytes(2, v)
+						if _, err := ins.Step(); err != nil {
+							b.Fatal(err)
+						}
+						ins.Reset()
+					}
+					if err := sqlitex.ExecuteTransient(conn, "COMMIT", nil); err != nil {
+						b.Fatal(err)
+					}
+
+					b.StopTimer()
+					ins.Finalize()
+					conn.Close()
+				}
+				b.ReportMetric(float64(batchN*b.N)/b.Elapsed().Seconds(), "rows/s")
+			})
+		}
+	}
+}
+
+func BenchmarkIndexInsertSingle(b *testing.B) {
+	const dim = 128
+	for _, storage := range []string{"float32", "int8"} {
+		b.Run(storage, func(b *testing.B) {
+			rng := rand.New(rand.NewSource(42))
+			conn, err := sqlite.OpenConn(":memory:")
+			if err != nil {
+				b.Fatal(err)
+			}
+			defer conn.Close()
+			if err := Register(conn, dim, WithQuantRange(-1.0, 1.0)); err != nil {
+				b.Fatal(err)
+			}
+			if err := sqlitex.ExecuteTransient(conn, fmt.Sprintf("CREATE VIRTUAL TABLE idx USING vector_index(%s)", storage), nil); err != nil {
+				b.Fatal(err)
+			}
+			ins := conn.Prep("INSERT INTO idx (rowid, embedding) VALUES (?1, ?2)")
+			defer ins.Finalize()
+			vec := Float32ToBlob(randomFloat32s(rng, dim))
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				ins.BindInt64(1, int64(i))
+				ins.BindBytes(2, vec)
+				if _, err := ins.Step(); err != nil {
+					b.Fatal(err)
+				}
+				ins.Reset()
+			}
+		})
 	}
 }

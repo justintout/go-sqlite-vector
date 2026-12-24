@@ -1,21 +1,21 @@
 // Package vector implements vector search for SQLite via scalar functions
-// registered with zombiezen.com/go/sqlite. It is implemented in pure Go
-// and requires no CGo.
+// and virtual tables registered with zombiezen.com/go/sqlite. It is
+// implemented in pure Go and requires no CGo.
 package vector
 
 import (
-	"context"
 	"encoding/binary"
-	"encoding/json"
 	"fmt"
 	"math"
+	"strconv"
+	"unsafe"
 
 	"zombiezen.com/go/sqlite"
 )
 
 // Embedder produces vector embeddings from text.
 type Embedder interface {
-	Embed(ctx context.Context, text string) ([]float32, error)
+	Embed(text string) ([]float32, error)
 }
 
 // Chunker splits text into chunks for embedding.
@@ -28,6 +28,8 @@ type config struct {
 	quantMin     float32
 	quantMax     float32
 	quantEnabled bool
+	quantScale2  float64 // ((quantMax - quantMin) / 255)^2
+	quantInvStep float64 // 255 / (quantMax - quantMin)
 	embedder     Embedder
 	chunker      Chunker
 }
@@ -59,8 +61,8 @@ func WithQuantRange(min, max float32) Option {
 	}
 }
 
-// Register registers all SQL functions on the given connection for vectors
-// of dimension dim. Returns an error if dim < 1.
+// Register registers all SQL functions and virtual table modules on the given
+// connection for vectors of dimension dim. Returns an error if dim < 1.
 func Register(conn *sqlite.Conn, dim int, opts ...Option) error {
 	if dim < 1 {
 		return fmt.Errorf("vector: dimension must be >= 1, got %d", dim)
@@ -69,34 +71,34 @@ func Register(conn *sqlite.Conn, dim int, opts ...Option) error {
 	for _, o := range opts {
 		o(cfg)
 	}
+	if cfg.quantEnabled {
+		r := float64(cfg.quantMax) - float64(cfg.quantMin)
+		s := r / 255
+		cfg.quantScale2 = s * s
+		cfg.quantInvStep = 255 / r
+	}
 
-	err := conn.CreateFunction("vector_encode", &sqlite.FunctionImpl{
+	floatBytes := cfg.dim * 4
+	quantBytes := 2 + cfg.dim
+
+	if err := conn.CreateFunction("vector_encode", &sqlite.FunctionImpl{
 		NArgs:         1,
 		Deterministic: true,
 		Scalar: func(ctx sqlite.Context, args []sqlite.Value) (sqlite.Value, error) {
 			if args[0].Type() == sqlite.TypeNull {
 				return sqlite.Value{}, nil
 			}
-			text := args[0].Text()
-			var nums []float64
-			if err := json.Unmarshal([]byte(text), &nums); err != nil {
-				return sqlite.Value{}, fmt.Errorf("vector_encode: invalid JSON: %v", err)
+			blob, err := encodeJSONVector(args[0].Text(), cfg.dim)
+			if err != nil {
+				return sqlite.Value{}, err
 			}
-			if len(nums) != cfg.dim {
-				return sqlite.Value{}, fmt.Errorf("vector_encode: expected dimension %d, got %d", cfg.dim, len(nums))
-			}
-			floats := make([]float32, len(nums))
-			for i, n := range nums {
-				floats[i] = float32(n)
-			}
-			return sqlite.BlobValue(Float32ToBlob(floats)), nil
+			return sqlite.BlobValue(blob), nil
 		},
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 
-	err = conn.CreateFunction("vector_distance", &sqlite.FunctionImpl{
+	if err := conn.CreateFunction("vector_distance", &sqlite.FunctionImpl{
 		NArgs:         2,
 		Deterministic: true,
 		Scalar: func(ctx sqlite.Context, args []sqlite.Value) (sqlite.Value, error) {
@@ -105,24 +107,25 @@ func Register(conn *sqlite.Conn, dim int, opts ...Option) error {
 			}
 			blobA := args[0].Blob()
 			blobB := args[1].Blob()
-			if isQuantizedBlob(blobA) || isQuantizedBlob(blobB) {
-				return sqlite.Value{}, fmt.Errorf("vector_distance: input is quantized, use vector_distance_q")
+			if len(blobA) != floatBytes {
+				if len(blobA) == quantBytes && isQuantizedBlob(blobA) {
+					return sqlite.Value{}, fmt.Errorf("vector_distance: input is quantized, use vector_distance_q")
+				}
+				return sqlite.Value{}, fmt.Errorf("vector_distance: expected %d bytes (dim=%d), got %d", floatBytes, cfg.dim, len(blobA))
 			}
-			expected := cfg.dim * 4
-			if len(blobA) != expected {
-				return sqlite.Value{}, fmt.Errorf("vector_distance: expected %d bytes (dim=%d), got %d", expected, cfg.dim, len(blobA))
-			}
-			if len(blobB) != expected {
-				return sqlite.Value{}, fmt.Errorf("vector_distance: expected %d bytes (dim=%d), got %d", expected, cfg.dim, len(blobB))
+			if len(blobB) != floatBytes {
+				if len(blobB) == quantBytes && isQuantizedBlob(blobB) {
+					return sqlite.Value{}, fmt.Errorf("vector_distance: input is quantized, use vector_distance_q")
+				}
+				return sqlite.Value{}, fmt.Errorf("vector_distance: expected %d bytes (dim=%d), got %d", floatBytes, cfg.dim, len(blobB))
 			}
 			return sqlite.FloatValue(l2Squared(blobA, blobB)), nil
 		},
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 
-	err = conn.CreateFunction("vector_quantize", &sqlite.FunctionImpl{
+	if err := conn.CreateFunction("vector_quantize", &sqlite.FunctionImpl{
 		NArgs:         1,
 		Deterministic: true,
 		Scalar: func(ctx sqlite.Context, args []sqlite.Value) (sqlite.Value, error) {
@@ -133,19 +136,20 @@ func Register(conn *sqlite.Conn, dim int, opts ...Option) error {
 				return sqlite.Value{}, fmt.Errorf("vector_quantize: quantization not configured, call Register with WithQuantRange")
 			}
 			blob := args[0].Blob()
-			expected := cfg.dim * 4
-			if len(blob) != expected {
-				return sqlite.Value{}, fmt.Errorf("vector_quantize: expected %d bytes (dim=%d), got %d", expected, cfg.dim, len(blob))
+			if len(blob) != floatBytes {
+				return sqlite.Value{}, fmt.Errorf("vector_quantize: expected %d bytes (dim=%d), got %d", floatBytes, cfg.dim, len(blob))
 			}
-			floats, _ := BlobToFloat32(blob)
-			return sqlite.BlobValue(quantize(floats, cfg.quantMin, cfg.quantMax)), nil
+			out := make([]byte, quantBytes)
+			out[0] = 0x00
+			out[1] = 0x01
+			quantizeBlobInto(out[2:], blob, float64(cfg.quantMin), cfg.quantInvStep)
+			return sqlite.BlobValue(out), nil
 		},
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 
-	err = conn.CreateFunction("vector_distance_q", &sqlite.FunctionImpl{
+	if err := conn.CreateFunction("vector_distance_q", &sqlite.FunctionImpl{
 		NArgs:         2,
 		Deterministic: true,
 		Scalar: func(ctx sqlite.Context, args []sqlite.Value) (sqlite.Value, error) {
@@ -163,21 +167,19 @@ func Register(conn *sqlite.Conn, dim int, opts ...Option) error {
 			if !isQuantizedBlob(blobB) {
 				return sqlite.Value{}, fmt.Errorf("vector_distance_q: input b is not quantized (missing magic bytes)")
 			}
-			expected := 2 + cfg.dim
-			if len(blobA) != expected {
-				return sqlite.Value{}, fmt.Errorf("vector_distance_q: expected %d bytes (dim=%d), got %d", expected, cfg.dim, len(blobA))
+			if len(blobA) != quantBytes {
+				return sqlite.Value{}, fmt.Errorf("vector_distance_q: expected %d bytes (dim=%d), got %d", quantBytes, cfg.dim, len(blobA))
 			}
-			if len(blobB) != expected {
-				return sqlite.Value{}, fmt.Errorf("vector_distance_q: expected %d bytes (dim=%d), got %d", expected, cfg.dim, len(blobB))
+			if len(blobB) != quantBytes {
+				return sqlite.Value{}, fmt.Errorf("vector_distance_q: expected %d bytes (dim=%d), got %d", quantBytes, cfg.dim, len(blobB))
 			}
-			return sqlite.FloatValue(l2SquaredQuantized(blobA, blobB, cfg.quantMin, cfg.quantMax)), nil
+			return sqlite.FloatValue(float64(l2SquaredInt8(blobA[2:], blobB[2:])) * cfg.quantScale2), nil
 		},
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 
-	err = conn.CreateFunction("vector_embed", &sqlite.FunctionImpl{
+	if err := conn.CreateFunction("vector_embed", &sqlite.FunctionImpl{
 		NArgs:         1,
 		Deterministic: false,
 		Scalar: func(ctx sqlite.Context, args []sqlite.Value) (sqlite.Value, error) {
@@ -187,8 +189,7 @@ func Register(conn *sqlite.Conn, dim int, opts ...Option) error {
 			if cfg.embedder == nil {
 				return sqlite.Value{}, fmt.Errorf("vector_embed: no embedder configured, call Register with WithEmbedder")
 			}
-			text := args[0].Text()
-			floats, err := cfg.embedder.Embed(context.Background(), text)
+			floats, err := cfg.embedder.Embed(args[0].Text())
 			if err != nil {
 				return sqlite.Value{}, fmt.Errorf("vector_embed: %w", err)
 			}
@@ -197,37 +198,46 @@ func Register(conn *sqlite.Conn, dim int, opts ...Option) error {
 			}
 			return sqlite.BlobValue(Float32ToBlob(floats)), nil
 		},
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 
-	err = conn.SetModule("vector_index", &sqlite.Module{
+	if err := conn.SetModule("vector_index", &sqlite.Module{
 		Create:  indexConnect(cfg, true),
 		Connect: indexConnect(cfg, false),
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 
-	err = conn.SetModule("vector_chunk", &sqlite.Module{
+	if err := conn.SetModule("vector_chunk", &sqlite.Module{
 		Connect: func(c *sqlite.Conn, opts *sqlite.VTableConnectOptions) (sqlite.VTable, *sqlite.VTableConfig, error) {
 			return &chunkVTable{chunker: cfg.chunker}, &sqlite.VTableConfig{
 				Declaration: "CREATE TABLE x(value TEXT, chunk_index INTEGER, text TEXT HIDDEN)",
 			}, nil
 		},
-	})
-	if err != nil {
+	}); err != nil {
 		return err
 	}
 
 	return nil
 }
 
+var isLittleEndian = func() bool {
+	var x uint16 = 1
+	return *(*byte)(unsafe.Pointer(&x)) == 1
+}()
+
 // Float32ToBlob converts a []float32 to a little-endian byte slice suitable
 // for storage as a SQLite blob.
 func Float32ToBlob(v []float32) []byte {
 	b := make([]byte, len(v)*4)
+	if len(v) == 0 {
+		return b
+	}
+	if isLittleEndian {
+		copy(b, unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(b)))
+		return b
+	}
 	for i, f := range v {
 		binary.LittleEndian.PutUint32(b[i*4:], math.Float32bits(f))
 	}
@@ -241,55 +251,116 @@ func BlobToFloat32(b []byte) ([]float32, error) {
 		return nil, fmt.Errorf("blob length %d is not a multiple of 4", len(b))
 	}
 	v := make([]float32, len(b)/4)
+	if len(v) == 0 {
+		return v, nil
+	}
+	if isLittleEndian {
+		copy(unsafe.Slice((*byte)(unsafe.Pointer(&v[0])), len(b)), b)
+		return v, nil
+	}
 	for i := range v {
 		v[i] = math.Float32frombits(binary.LittleEndian.Uint32(b[i*4:]))
 	}
 	return v, nil
 }
 
-// l2Squared computes squared L2 distance directly on two float32 blobs of equal
-// length. Decoding in place avoids allocating two []float32 per row scanned,
-// and unrolling the loop reduces bounds checks; both dominate scan time.
-func l2Squared(a, b []byte) float64 {
-	b = b[:len(a)]
-	var sum float64
-	i := 0
-	for ; i+16 <= len(a); i += 16 {
-		d0 := f32At(a, i) - f32At(b, i)
-		d1 := f32At(a, i+4) - f32At(b, i+4)
-		d2 := f32At(a, i+8) - f32At(b, i+8)
-		d3 := f32At(a, i+12) - f32At(b, i+12)
-		sum += d0*d0 + d1*d1 + d2*d2 + d3*d3
+// encodeJSONVector parses a JSON array of numbers directly into a float32 blob.
+func encodeJSONVector(s string, dim int) ([]byte, error) {
+	i := skipJSONSpace(s, 0)
+	if i >= len(s) || s[i] != '[' {
+		return nil, fmt.Errorf("vector_encode: invalid JSON: expected '['")
 	}
-	for ; i+4 <= len(a); i += 4 {
-		d := f32At(a, i) - f32At(b, i)
-		sum += d * d
+	i = skipJSONSpace(s, i+1)
+	if i < len(s) && s[i] == ']' {
+		if skipJSONSpace(s, i+1) != len(s) {
+			return nil, fmt.Errorf("vector_encode: invalid JSON: trailing characters")
+		}
+		return nil, fmt.Errorf("vector_encode: expected dimension %d, got 0", dim)
 	}
-	return sum
+
+	out := make([]byte, dim*4)
+	count := 0
+	for {
+		start := i
+		if i < len(s) && s[i] == '-' {
+			i++
+		}
+		if i >= len(s) || s[i] < '0' || s[i] > '9' {
+			return nil, fmt.Errorf("vector_encode: invalid JSON: expected number at position %d", start)
+		}
+		if s[i] == '0' {
+			i++
+		} else {
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+		}
+		if i < len(s) && s[i] == '.' {
+			i++
+			fracStart := i
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+			if i == fracStart {
+				return nil, fmt.Errorf("vector_encode: invalid JSON: malformed fraction at position %d", start)
+			}
+		}
+		if i < len(s) && (s[i] == 'e' || s[i] == 'E') {
+			i++
+			if i < len(s) && (s[i] == '+' || s[i] == '-') {
+				i++
+			}
+			expStart := i
+			for i < len(s) && s[i] >= '0' && s[i] <= '9' {
+				i++
+			}
+			if i == expStart {
+				return nil, fmt.Errorf("vector_encode: invalid JSON: malformed exponent at position %d", start)
+			}
+		}
+
+		f, err := strconv.ParseFloat(s[start:i], 32)
+		if err != nil {
+			return nil, fmt.Errorf("vector_encode: invalid JSON: %v", err)
+		}
+		if count < dim {
+			binary.LittleEndian.PutUint32(out[count*4:], math.Float32bits(float32(f)))
+		}
+		count++
+
+		i = skipJSONSpace(s, i)
+		if i >= len(s) {
+			return nil, fmt.Errorf("vector_encode: invalid JSON: unexpected end of input")
+		}
+		if s[i] == ']' {
+			i = skipJSONSpace(s, i+1)
+			if i != len(s) {
+				return nil, fmt.Errorf("vector_encode: invalid JSON: trailing characters")
+			}
+			if count != dim {
+				return nil, fmt.Errorf("vector_encode: expected dimension %d, got %d", dim, count)
+			}
+			return out, nil
+		}
+		if s[i] != ',' {
+			return nil, fmt.Errorf("vector_encode: invalid JSON: expected ',' or ']' at position %d", i)
+		}
+		i = skipJSONSpace(s, i+1)
+	}
 }
 
-func f32At(b []byte, i int) float64 {
-	return float64(math.Float32frombits(binary.LittleEndian.Uint32(b[i:])))
+func skipJSONSpace(s string, i int) int {
+	for i < len(s) && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') {
+		i++
+	}
+	return i
 }
 
 // l2SquaredQuantized computes the squared L2 distance between the dequantized
 // forms of two quantized blobs of equal length without dequantizing.
-// Dequantization is affine, so each component difference is
-// (qa - qb) * (max - min) / 255.
 func l2SquaredQuantized(a, b []byte, min, max float32) float64 {
-	scale := float64(max-min) / 255
-	return float64(l2SquaredInt8(a[2:], b[2:])) * scale * scale
-}
-
-// l2SquaredInt8 sums squared differences of raw int8 values of equal length.
-func l2SquaredInt8(a, b []byte) int64 {
-	b = b[:len(a)]
-	var sum int64
-	for i := range a {
-		d := int64(int8(a[i])) - int64(int8(b[i]))
-		sum += d * d
-	}
-	return sum
+	scale := (float64(max) - float64(min)) / 255
+	return float64(l2SquaredInt8(a[2:], b[2:])) * (scale * scale)
 }
 
 func isQuantizedBlob(b []byte) bool {
@@ -300,10 +371,10 @@ func quantize(v []float32, min, max float32) []byte {
 	b := make([]byte, 2+len(v))
 	b[0] = 0x00
 	b[1] = 0x01
-	r := max - min
+	invStep := 255.0 / (float64(max) - float64(min))
+	minF := float64(min)
 	for i, f := range v {
-		normalized := (f - min) / r * 255
-		q := math.Round(float64(normalized)) - 128
+		q := math.Round((float64(f)-minF)*invStep) - 128
 		if q < -128 {
 			q = -128
 		} else if q > 127 {
@@ -312,6 +383,22 @@ func quantize(v []float32, min, max float32) []byte {
 		b[2+i] = byte(int8(q))
 	}
 	return b
+}
+
+// quantizeBlobInto quantizes a float32 blob directly into dst (length dim)
+// without an intermediate []float32 allocation.
+func quantizeBlobInto(dst, blob []byte, minF, invStep float64) {
+	dst = dst[:len(blob)/4]
+	for i := range dst {
+		f := math.Float32frombits(binary.LittleEndian.Uint32(blob[i*4:]))
+		q := math.Round((float64(f)-minF)*invStep) - 128
+		if q < -128 {
+			q = -128
+		} else if q > 127 {
+			q = 127
+		}
+		dst[i] = byte(int8(q))
+	}
 }
 
 const chunkColValue = 0
@@ -366,8 +453,7 @@ func (cur *chunkCursor) Filter(id sqlite.IndexID, argv []sqlite.Value) error {
 	if len(argv) == 0 || argv[0].Type() == sqlite.TypeNull {
 		return nil
 	}
-	text := argv[0].Text()
-	chunks, err := cur.vtab.chunker.Chunk(text)
+	chunks, err := cur.vtab.chunker.Chunk(argv[0].Text())
 	if err != nil {
 		return fmt.Errorf("vector_chunk: %w", err)
 	}

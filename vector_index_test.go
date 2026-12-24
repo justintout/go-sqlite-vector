@@ -458,3 +458,184 @@ func TestVectorIndexSchema(t *testing.T) {
 		}
 	})
 }
+
+func TestVectorIndexMultiConnCoherence(t *testing.T) {
+	for _, storage := range []string{"float32", "int8"} {
+		t.Run(storage, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "shared.db")
+			openConn := func() *sqlite.Conn {
+				conn, err := sqlite.OpenConn(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := Register(conn, 4, WithQuantRange(0, 100)); err != nil {
+					t.Fatal(err)
+				}
+				return conn
+			}
+
+			c1 := openConn()
+			defer c1.Close()
+			execArgs(t, c1, fmt.Sprintf("CREATE VIRTUAL TABLE idx USING vector_index(%s, chunk_size=8)", storage))
+			execArgs(t, c1, "INSERT INTO idx (rowid, embedding) VALUES (1, ?), (2, ?), (3, ?)",
+				Float32ToBlob([]float32{10, 10, 10, 10}),
+				Float32ToBlob([]float32{20, 20, 20, 20}),
+				Float32ToBlob([]float32{30, 30, 30, 30}),
+			)
+
+			c2 := openConn()
+			defer c2.Close()
+			q := Float32ToBlob([]float32{10, 10, 10, 10})
+			rows := queryRows(t, c2, "SELECT rowid, distance FROM idx WHERE embedding MATCH ?1 AND k = 10", q)
+			if len(rows) != 3 || rows[0].id != 1 {
+				t.Fatalf("c2 initial rows = %+v, want 3 rows starting with 1", rows)
+			}
+
+			// Mutate via c1 (insert, update, delete) and verify c2 refreshes via data_version.
+			execArgs(t, c1, "BEGIN")
+			execArgs(t, c1, "INSERT INTO idx (rowid, embedding) VALUES (4, ?)", Float32ToBlob([]float32{10, 10, 10, 10}))
+			execArgs(t, c1, "UPDATE idx SET embedding = ? WHERE rowid = 2", Float32ToBlob([]float32{90, 90, 90, 90}))
+			execArgs(t, c1, "DELETE FROM idx WHERE rowid = 1")
+			execArgs(t, c1, "COMMIT")
+
+			rows = queryRows(t, c2, "SELECT rowid, distance FROM idx WHERE embedding MATCH ?1 AND k = 10", q)
+			if len(rows) != 3 || rows[0].id != 4 || rows[1].id != 3 || rows[2].id != 2 {
+				t.Fatalf("c2 after c1 commit = %+v, want order [4, 3, 2]", rows)
+			}
+
+			// Mutate via c2 and verify c1 refreshes.
+			execArgs(t, c2, "INSERT INTO idx (rowid, embedding) VALUES (5, ?)", Float32ToBlob([]float32{11, 10, 10, 10}))
+			rows = queryRows(t, c1, "SELECT rowid, distance FROM idx WHERE embedding MATCH ?1 AND k = 2", q)
+			if len(rows) != 2 || rows[0].id != 4 || rows[1].id != 5 {
+				t.Fatalf("c1 after c2 commit = %+v, want [4, 5]", rows)
+			}
+		})
+	}
+}
+
+func TestVectorIndexTransactionsAndSavepoints(t *testing.T) {
+	for _, storage := range []string{"float32", "int8"} {
+		t.Run(storage, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "tx.db")
+			openConn := func() *sqlite.Conn {
+				conn, err := sqlite.OpenConn(path)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := Register(conn, 4, WithQuantRange(0, 100)); err != nil {
+					t.Fatal(err)
+				}
+				return conn
+			}
+
+			conn := openConn()
+			execArgs(t, conn, fmt.Sprintf("CREATE VIRTUAL TABLE idx USING vector_index(%s, chunk_size=4)", storage))
+			execArgs(t, conn, "CREATE TABLE ref (id INTEGER PRIMARY KEY, e BLOB, q BLOB)")
+
+			v := func(x float32) []byte { return Float32ToBlob([]float32{x, x, x, x}) }
+			insertBoth := func(id int64, x float32) {
+				b := v(x)
+				execArgs(t, conn, "INSERT INTO idx (rowid, embedding) VALUES (?, ?)", id, b)
+				execArgs(t, conn, "INSERT INTO ref (id, e, q) VALUES (?, ?, vector_quantize(?))", id, b, b)
+			}
+
+			// Seed initial rows (autocommit single-row writes across chunk boundary).
+			for i := int64(1); i <= 6; i++ {
+				insertBoth(i, float32(i*10))
+			}
+
+			// Uncommitted writes visible inside tx, then rolled back cleanly.
+			execArgs(t, conn, "BEGIN")
+			execArgs(t, conn, "INSERT INTO idx (rowid, embedding) VALUES (99, ?)", v(1))
+			execArgs(t, conn, "DELETE FROM idx WHERE rowid = 1")
+			uncommitted := queryRows(t, conn, "SELECT rowid, distance FROM idx WHERE embedding MATCH ?1 AND k = 10", v(1))
+			if len(uncommitted) != 6 || uncommitted[0].id != 99 {
+				t.Fatalf("uncommitted view = %+v, want 6 rows starting with 99", uncommitted)
+			}
+			execArgs(t, conn, "ROLLBACK")
+
+			q := v(25)
+			assertRowsEqual(t,
+				queryRows(t, conn, "SELECT rowid, distance FROM idx WHERE embedding MATCH ?1 AND k = 100", q),
+				queryRows(t, conn, "SELECT id, "+refDistance(storage)+" AS d FROM ref ORDER BY d, id", q),
+			)
+
+			// Nested savepoints with insert, update, delete, and rollback-to.
+			execArgs(t, conn, "BEGIN")
+			insertBoth(7, 26)
+			execArgs(t, conn, "SAVEPOINT sp1")
+			execArgs(t, conn, "INSERT INTO idx (rowid, embedding) VALUES (8, ?)", v(25))
+			execArgs(t, conn, "UPDATE idx SET embedding = ? WHERE rowid = 2", v(99))
+			execArgs(t, conn, "DELETE FROM idx WHERE rowid = 3")
+			execArgs(t, conn, "SAVEPOINT sp2")
+			execArgs(t, conn, "INSERT INTO idx (rowid, embedding) VALUES (9, ?)", v(24))
+			execArgs(t, conn, "ROLLBACK TO sp2")
+			execArgs(t, conn, "ROLLBACK TO sp1")
+			execArgs(t, conn, "RELEASE sp1")
+
+			// Mid-statement constraint failure inside an explicit transaction.
+			err := sqlitex.ExecuteTransient(conn, "INSERT INTO idx (rowid, embedding) VALUES (10, ?1), (1, ?1)", &sqlitex.ExecOptions{
+				Args: []any{v(50)},
+			})
+			if err == nil || !strings.Contains(err.Error(), "UNIQUE constraint failed") {
+				t.Fatalf("mid-statement duplicate error = %v, want UNIQUE constraint failed", err)
+			}
+			execArgs(t, conn, "COMMIT")
+
+			assertRowsEqual(t,
+				queryRows(t, conn, "SELECT rowid, distance FROM idx WHERE embedding MATCH ?1 AND k = 100", q),
+				queryRows(t, conn, "SELECT id, "+refDistance(storage)+" AS d FROM ref ORDER BY d, id", q),
+			)
+			conn.Close()
+
+			// Reopen from disk and verify exact persisted state.
+			conn2 := openConn()
+			defer conn2.Close()
+			assertRowsEqual(t,
+				queryRows(t, conn2, "SELECT rowid, distance FROM idx WHERE embedding MATCH ?1 AND k = 100", q),
+				queryRows(t, conn2, "SELECT id, "+refDistance(storage)+" AS d FROM ref ORDER BY d, id", q),
+			)
+		})
+	}
+}
+
+func TestVectorIndexTieBreakingDeterminism(t *testing.T) {
+	for _, storage := range []string{"float32", "int8"} {
+		t.Run(storage, func(t *testing.T) {
+			conn := openTestConn(t)
+			if err := Register(conn, 128, WithQuantRange(-1, 1)); err != nil {
+				t.Fatal(err)
+			}
+			execArgs(t, conn, fmt.Sprintf("CREATE VIRTUAL TABLE idx USING vector_index(%s, chunk_size=512)", storage))
+
+			// Insert 6000 identical vectors so parallel search hits massive distance ties.
+			vec := make([]float32, 128)
+			for i := range vec {
+				vec[i] = 0.25
+			}
+			blob := Float32ToBlob(vec)
+			execArgs(t, conn, "BEGIN")
+			stmt := conn.Prep("INSERT INTO idx (rowid, embedding) VALUES (?1, ?2)")
+			for i := 5999; i >= 0; i-- { // insert in reverse rowid order
+				stmt.BindInt64(1, int64(i))
+				stmt.BindBytes(2, blob)
+				if _, err := stmt.Step(); err != nil {
+					t.Fatal(err)
+				}
+				stmt.Reset()
+			}
+			stmt.Finalize()
+			execArgs(t, conn, "COMMIT")
+
+			rows := queryRows(t, conn, "SELECT rowid, distance FROM idx WHERE embedding MATCH ?1 AND k = 20", blob)
+			if len(rows) != 20 {
+				t.Fatalf("got %d rows, want 20", len(rows))
+			}
+			for i, r := range rows {
+				if r.id != int64(i) || r.dist != 0 {
+					t.Fatalf("row %d = %+v, want {id:%d dist:0}", i, r, i)
+				}
+			}
+		})
+	}
+}

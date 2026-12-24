@@ -2,10 +2,6 @@
 
 This file governs how Claude Code works in this repository. These rules are mandatory.
 
-## Reference Documents
-
-- **SPEC.md**: the authoritative specification. All implementation decisions come from this document.
-
 ## Git and Commit Rules
 
 1. **A git repository is already initialized.** All work happens on the default branch.
@@ -16,7 +12,7 @@ This file governs how Claude Code works in this repository. These rules are mand
 
 ## Code Quality Standards
 
-- Follow the SPEC.md exactly. Do not add features, functions, or behaviors not specified.
+- Do not add features, functions, or behaviors beyond what the task asks for. Document user-visible behavior in README.md.
 - Do not add comments or docstrings beyond what is necessary for exported symbols.
 - Do not add error handling for impossible conditions.
 - Use standard library only (plus zombiezen.com/go/sqlite). No other dependencies.

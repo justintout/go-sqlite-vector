@@ -2,7 +2,6 @@ package vector
 
 import (
 	"bytes"
-	"context"
 	"errors"
 	"io"
 	"math"
@@ -17,7 +16,7 @@ type mockEmbedder struct {
 	err error
 }
 
-func (m *mockEmbedder) Embed(_ context.Context, _ string) ([]float32, error) {
+func (m *mockEmbedder) Embed(_ string) ([]float32, error) {
 	return m.vec, m.err
 }
 
@@ -472,6 +471,31 @@ func TestVectorDistance(t *testing.T) {
 			})
 		if err == nil {
 			t.Fatal("expected error for quantized blob input")
+		}
+	})
+
+	t.Run("float32 blob starting with 0x00 0x01 is accepted", func(t *testing.T) {
+		conn := openTestConn(t)
+		if err := Register(conn, 3); err != nil {
+			t.Fatal(err)
+		}
+		// 0x3f800100 in little-endian starts with bytes 0x00, 0x01 (same prefix as quantized header).
+		v := Float32ToBlob([]float32{math.Float32frombits(0x3f800100), 2.0, 3.0})
+		var dist float64
+		err := sqlitex.ExecuteTransient(conn,
+			"SELECT vector_distance(?1, ?1)",
+			&sqlitex.ExecOptions{
+				Args: []any{v},
+				ResultFunc: func(stmt *sqlite.Stmt) error {
+					dist = stmt.ColumnFloat(0)
+					return nil
+				},
+			})
+		if err != nil {
+			t.Fatalf("unexpected error for float32 blob starting with 0x00 0x01: %v", err)
+		}
+		if dist != 0 {
+			t.Errorf("distance = %v, want 0", dist)
 		}
 	})
 
