@@ -36,7 +36,7 @@ LIMIT 5;
 go get github.com/justintout/go-sqlite-vector
 ```
 
-Requires Go 1.26+. The only direct dependency is `zombiezen.com/go/sqlite`, which uses the pure Go `modernc.org/sqlite`.
+Requires Go 1.27+. The only direct dependency is `zombiezen.com/go/sqlite`, which uses the pure Go `modernc.org/sqlite`.
 
 ## Registration
 

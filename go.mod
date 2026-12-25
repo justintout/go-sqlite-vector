@@ -1,6 +1,8 @@
 module github.com/justintout/go-sqlite-vector
 
-go 1.26.0
+go 1.27.0
+
+retract v0.1.0 // arm64 assembly requires Go 1.27+; use v0.1.1
 
 require zombiezen.com/go/sqlite v1.4.3-0.20260620165750-ca2041ed3dd2
 
